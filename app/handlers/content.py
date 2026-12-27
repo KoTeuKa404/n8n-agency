@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import csv
-import io
 import json
+import asyncio
 from datetime import datetime, time, timedelta, timezone
 from typing import Awaitable, Callable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -24,7 +23,8 @@ from aiogram.types import (
 
 from config import Settings
 from db import (
-    bind_plan_item_to_post,
+    create_plan_post_once,
+    resolve_unknown_publication,
     create_plan,
     create_post,
     get_plan_item,
@@ -38,6 +38,7 @@ from db import (
     update_post_content,
 )
 from services.ai_client import AIClient, AIClientError
+from services.publisher import publish_once
 from services.content_generator import (
     IMPROVE_MODES,
     STYLE_PRESETS,
@@ -51,24 +52,60 @@ from services.content_generator import (
     improve_post,
     style_label,
 )
+from utils.safety import split_telegram_text
+from utils.content_export import _format_adapted_content, _format_creative_package, _creative_package_to_csv
 from utils.formatting import plan_item_preview, post_preview, queue_item
 
+from handlers.keyboards import (
+    main_menu_keyboard,
+    cancel_keyboard,
+    help_inline_keyboard,
+    post_keyboard,
+    schedule_quick_keyboard,
+    style_keyboard,
+    plan_keyboard,
+)
+
+from utils.command_parsing import (
+    parse_callback_id,
+    _command_args,
+    _parse_id_arg,
+    _parse_improve_args,
+    _parse_schedule_args,
+    _quick_schedule_to_text,
+    _parse_local_datetime,
+    _parse_time,
+    _tz,
+)
+
 router = Router()
+_ai_slots = asyncio.Semaphore(2)
+_active_plan_items: set[tuple[str, int]] = set()
 
 
 async def _safe_edit(message: Message, text: str, **kwargs) -> None:
+    chunks = split_telegram_text(text) or ["—"]
+    edit_kwargs = dict(kwargs)
+    if isinstance(edit_kwargs.get("reply_markup"), ReplyKeyboardMarkup):
+        edit_kwargs.pop("reply_markup")
     try:
-        await message.edit_text(text, **kwargs)
-    except TelegramBadRequest:
-        await message.answer(text, **kwargs)
+        await message.edit_text(chunks[0], **edit_kwargs)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            await message.answer(chunks[0], **kwargs)
+    for chunk in chunks[1:]:
+        await message.answer(chunk, **kwargs)
 
 
 async def _run_ai_with_status(wait_msg: Message, ai_client: AIClient, work: Callable[[], Awaitable[object]]) -> object:
     async def notify(text: str) -> None:
         await _safe_edit(wait_msg, text, reply_markup=main_menu_keyboard())
 
-    async with ai_client.status_notifications(notify):
-        return await work()
+    if _ai_slots.locked():
+        raise AIClientError("AI is busy; retry later")
+    async with _ai_slots:
+        async with ai_client.status_notifications(notify):
+            return await work()
 
 
 class ContentStates(StatesGroup):
@@ -96,6 +133,8 @@ HELP_TEXT = (
     "/scheduled — показати тільки заплановані пости\n"
     "/publish id — опублікувати пост у TARGET_CHANNEL_ID\n"
     "/reject id — відхилити пост\n"
+    "/publication_issues — проблемні публікації\n"
+    "/resolve_publication — ручне підтвердження результату\n"
     "/chatid — показати id поточного чату\n"
     "/examples — готові приклади\n"
     "/menu — повернути панель кнопок\n"
@@ -152,116 +191,18 @@ def is_admin(user_id: int | None, settings: Settings) -> bool:
     return user_id in settings.admin_ids
 
 
-def main_menu_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="🧠 Ідеї"), KeyboardButton(text="✍️ Пост")],
-            [KeyboardButton(text="🧲 Заголовки"), KeyboardButton(text="🗓 План")],
-            [KeyboardButton(text="🎭 Стиль"), KeyboardButton(text="🌐 Адаптація")],
-            [KeyboardButton(text="🎯 Креативи")],
-            [KeyboardButton(text="📋 Черга"), KeyboardButton(text="🆔 Chat ID")],
-            [KeyboardButton(text="📖 Допомога"), KeyboardButton(text="🧪 Приклади")],
-        ],
-        resize_keyboard=True,
-        input_field_placeholder="Обери дію або напиши команду",
-    )
 
 
-def cancel_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="❌ Скасувати")]],
-        resize_keyboard=True,
-        input_field_placeholder="Введи дані або скасуй дію",
-    )
 
 
-def help_inline_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🧠 /idea", callback_data="hint:idea"),
-                InlineKeyboardButton(text="✍️ /post", callback_data="hint:post"),
-            ],
-            [
-                InlineKeyboardButton(text="🧲 /titles", callback_data="hint:titles"),
-                InlineKeyboardButton(text="🔁 /improve", callback_data="hint:improve"),
-            ],
-            [
-                InlineKeyboardButton(text="🌐 /adapt", callback_data="hint:adapt"),
-                InlineKeyboardButton(text="🎯 /creative", callback_data="hint:creative"),
-            ],
-            [
-                InlineKeyboardButton(text="🗓 /plan", callback_data="hint:plan"),
-            ],
-            [
-                InlineKeyboardButton(text="🎭 /style", callback_data="hint:style"),
-                InlineKeyboardButton(text="📋 /queue", callback_data="hint:queue"),
-            ],
-            [
-                InlineKeyboardButton(text="🕒 /schedule", callback_data="hint:schedule"),
-                InlineKeyboardButton(text="🚀 /publish", callback_data="hint:publish"),
-            ],
-            [
-                InlineKeyboardButton(text="🆔 /chatid", callback_data="hint:chatid"),
-            ],
-        ]
-    )
 
 
-def post_keyboard(post_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✅ Approve", callback_data=f"approve:{post_id}"),
-                InlineKeyboardButton(text="🚀 Publish", callback_data=f"publish:{post_id}"),
-            ],
-            [
-                InlineKeyboardButton(text="🔁 Improve", callback_data=f"improve:{post_id}:better"),
-                InlineKeyboardButton(text="✂️ Shorten", callback_data=f"improve:{post_id}:shorter"),
-            ],
-            [
-                InlineKeyboardButton(text="🔥 Stronger", callback_data=f"improve:{post_id}:stronger"),
-                InlineKeyboardButton(text="🎯 CTA", callback_data=f"improve:{post_id}:cta"),
-            ],
-            [
-                InlineKeyboardButton(text="🌐 Adapt", callback_data=f"adaptpost:{post_id}"),
-                InlineKeyboardButton(text="🕒 Schedule", callback_data=f"schedule:{post_id}"),
-            ],
-            [
-                InlineKeyboardButton(text="🗑 Reject", callback_data=f"reject:{post_id}"),
-            ],
-        ]
-    )
 
 
-def schedule_quick_keyboard(post_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="Сьогодні 18:00", callback_data=f"quick_schedule:{post_id}:today18"),
-                InlineKeyboardButton(text="Завтра 09:00", callback_data=f"quick_schedule:{post_id}:tomorrow09"),
-            ],
-            [
-                InlineKeyboardButton(text="Завтра 18:00", callback_data=f"quick_schedule:{post_id}:tomorrow18"),
-                InlineKeyboardButton(text="Ввести вручну", callback_data=f"manual_schedule:{post_id}"),
-            ],
-        ]
-    )
 
 
-def style_keyboard(current_style: str) -> InlineKeyboardMarkup:
-    rows = []
-    for key, data in STYLE_PRESETS.items():
-        prefix = "✅ " if key == current_style else ""
-        rows.append([InlineKeyboardButton(text=f"{prefix}{data['label']}", callback_data=f"style:{key}")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def plan_keyboard(plan_id: int, item_ids: list[int]) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text=f"✍️ Згенерувати пост: день {idx}", callback_data=f"planpost:{item_id}")]
-            for idx, item_id in enumerate(item_ids, start=1)]
-    rows.append([InlineKeyboardButton(text="📋 Відкрити чергу", callback_data="show_queue")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @router.message(Command("start"))
@@ -658,6 +599,27 @@ async def schedule_from_state(message: Message, state: FSMContext, settings: Set
     await _schedule_post_by_text(message, settings, post_id, raw_dt)
 
 
+@router.message(Command("publication_issues"))
+async def publication_issues(message: Message, settings: Settings) -> None:
+    if not is_admin(message.from_user.id if message.from_user else None, settings):
+        return
+    posts = await list_posts(settings.db_path, statuses=("publishing", "publish_unknown"), limit=50)
+    lines = [f"#{post.id}: {post.status}" for post in posts]
+    await message.answer("\n".join(lines) if lines else "Проблемних публікацій немає.")
+
+
+@router.message(Command("resolve_publication"))
+async def resolve_publication(message: Message, settings: Settings) -> None:
+    if not is_admin(message.from_user.id if message.from_user else None, settings):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 4 or not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 18 or parts[2] not in ("delivered", "not_delivered") or parts[3] != "confirm":
+        await message.answer("Перевір канал вручну. Потім: /resolve_publication ID delivered confirm або /resolve_publication ID not_delivered confirm. Другий варіант повертає пост до approved без надсилання.")
+        return
+    ok = await resolve_unknown_publication(settings.db_path, int(parts[1]), delivered=parts[2] == "delivered")
+    await message.answer("Статус оновлено. Повідомлення не надсилалося." if ok else "Пост не знайдено або його статус не publish_unknown.")
+
+
 @router.message(Command("publish"))
 async def publish_command(message: Message, bot: Bot, settings: Settings) -> None:
     if not is_admin(message.from_user.id if message.from_user else None, settings):
@@ -690,9 +652,9 @@ async def reject_command(message: Message, settings: Settings) -> None:
 
 @router.callback_query(F.data.startswith("hint:"))
 async def hint_callback(callback: CallbackQuery) -> None:
-    key = (callback.data or "").split(":", 1)[1]
+    key = (callback.data or "").partition(":")[2]
     text = HINTS.get(key, "Підказку не знайдено.")
-    if callback.message:
+    if isinstance(callback.message, Message):
         await callback.message.answer(text, reply_markup=main_menu_keyboard())
     await callback.answer()
 
@@ -703,20 +665,23 @@ async def style_callback(callback: CallbackQuery, settings: Settings) -> None:
         await callback.answer("Немає доступу.", show_alert=True)
         return
 
-    style = (callback.data or "").split(":", 1)[1]
+    style = (callback.data or "").partition(":")[2]
     if style not in STYLE_PRESETS:
         await callback.answer("Невідомий стиль.", show_alert=True)
         return
 
     await set_setting(settings.db_path, "selected_style", style)
-    if callback.message:
+    if isinstance(callback.message, Message):
         await callback.message.answer(f"Стиль змінено на: {style_label(style)}", reply_markup=main_menu_keyboard())
     await callback.answer()
 
 
 @router.callback_query(F.data == "show_queue")
 async def show_queue_callback(callback: CallbackQuery, settings: Settings) -> None:
-    if callback.message:
+    if not is_admin(callback.from_user.id if callback.from_user else None, settings):
+        await callback.answer("Немає доступу.", show_alert=True)
+        return
+    if isinstance(callback.message, Message):
         await _send_queue(callback.message, settings)
     await callback.answer()
 
@@ -727,9 +692,12 @@ async def approve_callback(callback: CallbackQuery, settings: Settings) -> None:
         await callback.answer("Немає доступу.", show_alert=True)
         return
 
-    post_id = int((callback.data or "0").split(":", 1)[1])
+    post_id = parse_callback_id(callback.data)
+    if post_id is None:
+        await callback.answer("Невірний формат callback.", show_alert=True)
+        return
     ok = await set_status(settings.db_path, post_id, "approved")
-    if callback.message:
+    if isinstance(callback.message, Message):
         await callback.message.answer("Пост затверджено." if ok else "Пост не знайдено.", reply_markup=main_menu_keyboard())
     await callback.answer()
 
@@ -740,9 +708,12 @@ async def reject_callback(callback: CallbackQuery, settings: Settings) -> None:
         await callback.answer("Немає доступу.", show_alert=True)
         return
 
-    post_id = int((callback.data or "0").split(":", 1)[1])
+    post_id = parse_callback_id(callback.data)
+    if post_id is None:
+        await callback.answer("Невірний формат callback.", show_alert=True)
+        return
     ok = await set_status(settings.db_path, post_id, "rejected")
-    if callback.message:
+    if isinstance(callback.message, Message):
         await callback.message.answer("Пост відхилено." if ok else "Пост не знайдено.", reply_markup=main_menu_keyboard())
     await callback.answer()
 
@@ -753,11 +724,16 @@ async def publish_callback(callback: CallbackQuery, bot: Bot, settings: Settings
         await callback.answer("Немає доступу.", show_alert=True)
         return
 
-    post_id = int((callback.data or "0").split(":", 1)[1])
-    result = await _publish_post(bot, settings, post_id)
-    if callback.message:
-        await callback.message.answer(result, reply_markup=main_menu_keyboard())
+    post_id = parse_callback_id(callback.data)
+    if post_id is None:
+        await callback.answer("Невірний формат callback.", show_alert=True)
+        return
+    if not isinstance(callback.message, Message):
+        await callback.answer("Повідомлення недоступне.", show_alert=True)
+        return
     await callback.answer()
+    result = await _publish_post(bot, settings, post_id)
+    await callback.message.answer(result, reply_markup=main_menu_keyboard())
 
 
 @router.callback_query(F.data.startswith("improve:"))
@@ -767,16 +743,22 @@ async def improve_callback(callback: CallbackQuery, settings: Settings, ai_clien
         return
 
     parts = (callback.data or "").split(":")
-    if len(parts) < 3:
+    if len(parts) != 3:
         await callback.answer("Невірний формат callback.", show_alert=True)
         return
 
-    post_id = int(parts[1])
-    mode = parts[2] if parts[2] in IMPROVE_MODES else "better"
+    post_id = parse_callback_id(callback.data, fields=3)
+    if post_id is None:
+        await callback.answer("Невірний формат callback.", show_alert=True)
+        return
+    if parts[2] not in IMPROVE_MODES:
+        await callback.answer("Невідомий режим.", show_alert=True)
+        return
+    mode = parts[2]
 
-    if callback.message:
-        await _improve_post_response(callback.message, settings, ai_client, post_id, mode)
     await callback.answer()
+    if isinstance(callback.message, Message):
+        await _improve_post_response(callback.message, settings, ai_client, post_id, mode)
 
 
 @router.callback_query(F.data.startswith("adaptpost:"))
@@ -785,10 +767,13 @@ async def adapt_post_callback(callback: CallbackQuery, settings: Settings, ai_cl
         await callback.answer("Немає доступу.", show_alert=True)
         return
 
-    post_id = int((callback.data or "0").split(":", 1)[1])
-    if callback.message:
-        await _adapt_content_response(callback.message, settings, ai_client, str(post_id))
+    post_id = parse_callback_id(callback.data)
+    if post_id is None:
+        await callback.answer("Невірний формат callback.", show_alert=True)
+        return
     await callback.answer()
+    if isinstance(callback.message, Message):
+        await _adapt_content_response(callback.message, settings, ai_client, str(post_id))
 
 
 @router.callback_query(F.data.startswith("schedule:"))
@@ -797,13 +782,16 @@ async def schedule_callback(callback: CallbackQuery, settings: Settings) -> None
         await callback.answer("Немає доступу.", show_alert=True)
         return
 
-    post_id = int((callback.data or "0").split(":", 1)[1])
+    post_id = parse_callback_id(callback.data)
+    if post_id is None:
+        await callback.answer("Невірний формат callback.", show_alert=True)
+        return
     post = await get_post(settings.db_path, post_id)
     if post is None:
         await callback.answer("Пост не знайдено.", show_alert=True)
         return
 
-    if callback.message:
+    if isinstance(callback.message, Message):
         await callback.message.answer(
             f"Обери швидкий час або введи вручну для Post #{post_id}.\n\n"
             f"Ручний формат: 2026-06-23 18:00\n"
@@ -819,10 +807,13 @@ async def manual_schedule_callback(callback: CallbackQuery, state: FSMContext, s
         await callback.answer("Немає доступу.", show_alert=True)
         return
 
-    post_id = int((callback.data or "0").split(":", 1)[1])
+    post_id = parse_callback_id(callback.data)
+    if post_id is None:
+        await callback.answer("Невірний формат callback.", show_alert=True)
+        return
     await state.update_data(schedule_post_id=post_id)
     await state.set_state(ContentStates.waiting_for_schedule_datetime)
-    if callback.message:
+    if isinstance(callback.message, Message):
         await callback.message.answer(
             f"Введи дату/час для Post #{post_id}.\n\n"
             f"Приклади:\n"
@@ -843,11 +834,17 @@ async def quick_schedule_callback(callback: CallbackQuery, settings: Settings) -
         return
 
     parts = (callback.data or "").split(":")
-    post_id = int(parts[1])
+    post_id = parse_callback_id(callback.data, fields=3)
+    if post_id is None:
+        await callback.answer("Невірний формат callback.", show_alert=True)
+        return
     preset = parts[2]
+    if preset not in ("today18", "tomorrow09", "tomorrow18"):
+        await callback.answer("Невідомий час.", show_alert=True)
+        return
     raw_dt = _quick_schedule_to_text(preset)
 
-    if callback.message:
+    if isinstance(callback.message, Message):
         await _schedule_post_by_text(callback.message, settings, post_id, raw_dt)
     await callback.answer()
 
@@ -858,15 +855,18 @@ async def planpost_callback(callback: CallbackQuery, settings: Settings, ai_clie
         await callback.answer("Немає доступу.", show_alert=True)
         return
 
-    item_id = int((callback.data or "0").split(":", 1)[1])
+    item_id = parse_callback_id(callback.data)
+    if item_id is None:
+        await callback.answer("Невірний формат callback.", show_alert=True)
+        return
     item = await get_plan_item(settings.db_path, item_id)
     if item is None:
         await callback.answer("Пункт плану не знайдено.", show_alert=True)
         return
 
-    if callback.message:
-        await _generate_post_from_plan_item(callback.message, settings, ai_client, item_id)
     await callback.answer()
+    if isinstance(callback.message, Message):
+        await _generate_post_from_plan_item(callback.message, settings, ai_client, item_id)
 
 
 @router.message()
@@ -951,7 +951,7 @@ async def _improve_post_response(message: Message, settings: Settings, ai_client
         await message.answer("Пост не знайдено.", reply_markup=main_menu_keyboard())
         return
 
-    if post.status == "published":
+    if post.status not in ("draft", "approved", "scheduled"):
         await message.answer("Пост уже опублікований. Краще створи нову версію через /post або скопіюй текст вручну.", reply_markup=main_menu_keyboard())
         return
 
@@ -986,9 +986,10 @@ async def _improve_post_response(message: Message, settings: Settings, ai_client
         cta=improved["cta"],
         hashtags=improved["hashtags"],
         style=style,
+        expected=post,
     )
     if not ok:
-        await _safe_edit(wait_msg, "Не вдалося оновити пост у базі.")
+        await _safe_edit(wait_msg, "Пост змінився або недоступний для редагування. Повтори запит.")
         return
 
     saved = await get_post(settings.db_path, post_id)
@@ -1035,9 +1036,29 @@ async def _generate_plan_response(message: Message, settings: Settings, ai_clien
 
 
 async def _generate_post_from_plan_item(message: Message, settings: Settings, ai_client: AIClient, item_id: int) -> None:
+    key = (settings.db_path, item_id)
+    if key in _active_plan_items:
+        await message.answer("Цей пункт плану вже генерується.")
+        return
+    _active_plan_items.add(key)
+    try:
+        await _generate_plan_item_impl(message, settings, ai_client, item_id)
+    finally:
+        _active_plan_items.discard(key)
+
+
+async def _generate_plan_item_impl(message: Message, settings: Settings, ai_client: AIClient, item_id: int) -> None:
     item = await get_plan_item(settings.db_path, item_id)
     if item is None:
         await message.answer("Пункт плану не знайдено.", reply_markup=main_menu_keyboard())
+        return
+
+    if item.post_id is not None:
+        existing = await get_post(settings.db_path, item.post_id)
+        if existing is not None:
+            await message.answer(post_preview(existing, timezone_name=settings.timezone), reply_markup=post_keyboard(existing.id))
+            return
+        await message.answer("Пов’язаний пост не знайдено.")
         return
 
     style = await _selected_style(settings)
@@ -1052,15 +1073,17 @@ async def _generate_post_from_plan_item(message: Message, settings: Settings, ai
         await _safe_edit(wait_msg, "AI повернув неповний пост. Спробуй інший пункт плану.")
         return
 
-    post_id = await create_post(
-        settings.db_path,
+    post_id = await create_plan_post_once(
+        settings.db_path, item_id,
         title=draft["title"],
         body=draft["body"],
         cta=draft["cta"],
         hashtags=draft["hashtags"],
         style=style,
     )
-    await bind_plan_item_to_post(settings.db_path, item_id, post_id)
+    if post_id is None:
+        await _safe_edit(wait_msg, "Пункт плану більше недоступний.")
+        return
     saved = await get_post(settings.db_path, post_id)
     if saved is None:
         await _safe_edit(wait_msg, "Пост згенеровано, але не вдалося прочитати його з бази.")
@@ -1107,7 +1130,7 @@ async def _generate_creatives_response(message: Message, settings: Settings, ai_
         await _safe_edit(wait_msg, "AI не повернув креативи. Спробуй описати продукт/оффер конкретніше.")
         return
 
-    await _safe_edit(wait_msg, _format_creative_package(package)[:3900])
+    await _safe_edit(wait_msg, _format_creative_package(package))
 
     json_bytes = json.dumps(package, ensure_ascii=False, indent=2).encode("utf-8")
     csv_bytes = _creative_package_to_csv(package).encode("utf-8-sig")
@@ -1124,85 +1147,10 @@ async def _generate_creatives_response(message: Message, settings: Settings, ai_
     )
 
 
-def _format_adapted_content(data: dict) -> str:
-    tg = data.get("telegram", {})
-    ig = data.get("instagram", {})
-    li = data.get("linkedin", {})
-    tt = data.get("tiktok", {})
-    yt = data.get("youtube_shorts", {})
-    x = data.get("x_thread", {})
-
-    lines = ["Адаптація під 6 платформ", ""]
-    lines += ["Telegram", f"Заголовок: {tg.get('title') or '-'}", tg.get("post") or "-", tg.get("cta") or "", " ".join(tg.get("hashtags", [])), ""]
-    lines += ["Instagram", ig.get("caption") or "-", " ".join(ig.get("hashtags", [])), ""]
-    lines += ["LinkedIn", li.get("post") or "-", ""]
-    lines += ["TikTok / Reels", f"Hook: {tt.get('hook') or '-'}", tt.get("script") or "-", f"Caption: {tt.get('caption') or '-'}", " ".join(tt.get("hashtags", [])), ""]
-    lines += ["YouTube Shorts", f"Title: {yt.get('title') or '-'}", yt.get("script") or "-", f"Description: {yt.get('description') or '-'}", " ".join(yt.get("hashtags", [])), ""]
-    lines += ["X / Twitter thread"]
-    for idx, tweet in enumerate(x.get("tweets", []), start=1):
-        lines.append(f"{idx}. {tweet}")
-    return "\n".join(line for line in lines if line is not None)
 
 
-def _format_creative_package(package: dict) -> str:
-    lines = ["AI Creative Agent — рекламні креативи", ""]
-    lines.append(f"Продукт: {package.get('product_summary') or '-'}")
-    lines.append(f"Ціль кампанії: {package.get('campaign_goal') or '-'}")
-    lines.append("")
-
-    lines.append("Аудиторії:")
-    for idx, audience in enumerate(package.get("audiences", []), start=1):
-        lines.append(f"{idx}. {audience.get('name') or '-'} — {audience.get('segment') or '-'}")
-        pains = audience.get("pain_points", [])
-        if pains:
-            lines.append("   Болі: " + "; ".join(pains[:3]))
-    lines.append("")
-
-    lines.append("Креативні гіпотези:")
-    for idx, creative in enumerate(package.get("creatives", [])[:8], start=1):
-        lines.append(f"{idx}. {creative.get('headline') or 'Без заголовка'}")
-        lines.append(f"   Аудиторія: {creative.get('audience') or '-'}")
-        lines.append(f"   Гіпотеза: {creative.get('hypothesis') or '-'}")
-        lines.append(f"   Angle: {creative.get('angle') or '-'}")
-        lines.append(f"   CTA: {creative.get('cta') or '-'}")
-        lines.append(f"   Visual: {creative.get('visual_prompt') or '-'}")
-        lines.append("")
-
-    testing_plan = package.get("testing_plan", [])
-    if testing_plan:
-        lines.append("План тесту:")
-        for idx, step in enumerate(testing_plan[:5], start=1):
-            lines.append(f"{idx}. {step}")
-        lines.append("")
-
-    if package.get("recommended_next_step"):
-        lines.append("Наступний крок:")
-        lines.append(package["recommended_next_step"])
-
-    lines.append("\nПовна версія нижче у JSON/CSV файлах.")
-    return "\n".join(lines)
 
 
-def _creative_package_to_csv(package: dict) -> str:
-    buffer = io.StringIO()
-    fieldnames = [
-        "audience",
-        "pain",
-        "hypothesis",
-        "angle",
-        "headline",
-        "primary_text",
-        "visual_prompt",
-        "short_video_script",
-        "cta",
-        "platform",
-        "risk_notes",
-    ]
-    writer = csv.DictWriter(buffer, fieldnames=fieldnames)
-    writer.writeheader()
-    for creative in package.get("creatives", []):
-        writer.writerow({key: creative.get(key, "") for key in fieldnames})
-    return buffer.getvalue()
 
 
 async def _send_queue(message: Message, settings: Settings) -> None:
@@ -1211,10 +1159,8 @@ async def _send_queue(message: Message, settings: Settings) -> None:
         await message.answer("Черга порожня.", reply_markup=main_menu_keyboard())
         return
 
-    await message.answer(
-        "Черга:\n\n" + "\n".join(queue_item(item, timezone_name=settings.timezone) for item in posts),
-        reply_markup=main_menu_keyboard(),
-    )
+    for chunk in split_telegram_text("Черга:\n\n" + "\n".join(queue_item(item, timezone_name=settings.timezone) for item in posts)):
+        await message.answer(chunk, reply_markup=main_menu_keyboard())
 
 
 async def _publish_post(bot: Bot, settings: Settings, post_id: int) -> str:
@@ -1227,11 +1173,16 @@ async def _publish_post(bot: Bot, settings: Settings, post_id: int) -> str:
     if post.status == "published":
         return "Пост уже був опублікований."
     if post.status == "rejected":
-        return "Пост відхилений. Спочатку зміни статус або створи новий."
+        return "Пост відхилений. Створи новий пост."
 
-    await bot.send_message(settings.target_channel_id, post.telegram_text, disable_web_page_preview=True)
-    await set_status(settings.db_path, post_id, "published")
-    return f"Опубліковано пост #{post_id}."
+    result = await publish_once(bot, settings, post_id)
+    if result == "published":
+        return f"Опубліковано пост #{post_id}."
+    if result == "too_long":
+        return "Пост перевищує ліміт Telegram (4096). Скороти його перед публікацією."
+    if result == "unknown":
+        return "Результат публікації невідомий. Перевір канал вручну; автоматичного повтору не буде."
+    return "Пост недоступний для публікації або вже обробляється."
 
 
 async def _schedule_post_by_text(message: Message, settings: Settings, post_id: int, raw_dt: str) -> None:
@@ -1272,124 +1223,20 @@ async def _selected_style(settings: Settings) -> str:
     return style if style in STYLE_PRESETS else "expert"
 
 
-def _command_args(text: Optional[str]) -> str:
-    if not text:
-        return ""
-    parts = text.split(maxsplit=1)
-    return parts[1].strip() if len(parts) > 1 else ""
 
 
-def _parse_id_arg(text: Optional[str]) -> Optional[int]:
-    args = _command_args(text)
-    if not args:
-        return None
-    first = args.split(maxsplit=1)[0]
-    try:
-        return int(first)
-    except ValueError:
-        return None
 
 
-def _parse_improve_args(text: Optional[str]) -> tuple[Optional[int], str]:
-    args = _command_args(text)
-    if not args:
-        return None, "better"
-    parts = args.split(maxsplit=1)
-    try:
-        post_id = int(parts[0])
-    except ValueError:
-        return None, "better"
-    mode = parts[1].strip().lower() if len(parts) > 1 else "better"
-    if mode not in IMPROVE_MODES:
-        mode = "better"
-    return post_id, mode
 
 
-def _parse_schedule_args(args: str) -> tuple[Optional[int], str]:
-    if not args:
-        return None, ""
-    parts = args.split(maxsplit=1)
-    try:
-        post_id = int(parts[0])
-    except ValueError:
-        return None, ""
-    return post_id, parts[1].strip() if len(parts) > 1 else ""
 
 
-def _quick_schedule_to_text(preset: str) -> str:
-    if preset == "today18":
-        return "18:00"
-    if preset == "tomorrow09":
-        return "завтра 09:00"
-    if preset == "tomorrow18":
-        return "завтра 18:00"
-    return "18:00"
 
 
-def _parse_local_datetime(raw: str, timezone_name: str) -> datetime:
-    text = raw.strip().lower().replace(",", " ")
-    tz = _tz(timezone_name)
-    now = datetime.now(tz)
-
-    if text.startswith("завтра"):
-        time_part = text.replace("завтра", "", 1).strip()
-        parsed_time = _parse_time(time_part or "09:00")
-        return datetime.combine(now.date() + timedelta(days=1), parsed_time, tzinfo=tz)
-
-    # HH:MM -> today, or tomorrow if this time already passed.
-    try:
-        parsed_time = _parse_time(text)
-        candidate = datetime.combine(now.date(), parsed_time, tzinfo=tz)
-        if candidate <= now:
-            candidate += timedelta(days=1)
-        return candidate
-    except ValueError:
-        pass
-
-    formats = [
-        "%Y-%m-%d %H:%M",
-        "%Y.%m.%d %H:%M",
-        "%d.%m.%Y %H:%M",
-        "%d.%m %H:%M",
-    ]
-    for fmt in formats:
-        try:
-            parsed = datetime.strptime(text, fmt)
-            if fmt == "%d.%m %H:%M":
-                parsed = parsed.replace(year=now.year)
-                candidate = parsed.replace(tzinfo=tz)
-                if candidate <= now:
-                    candidate = candidate.replace(year=now.year + 1)
-                return candidate
-            return parsed.replace(tzinfo=tz)
-        except ValueError:
-            continue
-
-    raise ValueError(
-        "Не зміг розпізнати дату/час.\n\n"
-        "Формати:\n"
-        "2026-06-23 18:00\n"
-        "23.06 18:00\n"
-        "18:00\n"
-        "завтра 09:00"
-    )
 
 
-def _parse_time(raw: str) -> time:
-    text = raw.strip().replace(".", ":")
-    for fmt in ("%H:%M", "%H"):
-        try:
-            return datetime.strptime(text, fmt).time()
-        except ValueError:
-            continue
-    raise ValueError("Invalid time")
 
 
-def _tz(timezone_name: str) -> ZoneInfo:
-    try:
-        return ZoneInfo(timezone_name)
-    except ZoneInfoNotFoundError:
-        return ZoneInfo("UTC")
 
 
 def _ai_error_text(exc: Exception) -> str:
@@ -1409,4 +1256,4 @@ def _ai_error_text(exc: Exception) -> str:
     else:
         prefix = "AI-запит не вдався."
 
-    return f"{prefix}\n\nТехнічна помилка: {error_text[:1200]}"
+    return prefix

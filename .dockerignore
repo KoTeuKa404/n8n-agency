@@ -1,0 +1,11 @@
+**
+!app/
+!app/**
+!pyproject.toml
+!README.md
+**/__pycache__
+**/*.pyc
+**/.env*
+**/*.sqlite*
+**/*.db
+**/*.egg-info

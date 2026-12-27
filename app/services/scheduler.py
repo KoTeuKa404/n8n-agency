@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from aiogram import Bot
 
 from config import Settings
-from db import list_due_scheduled_posts, set_status
+from db import list_due_scheduled_posts
+from services.publisher import publish_once
 
 logger = logging.getLogger(__name__)
 
@@ -26,9 +27,9 @@ async def scheduled_publisher_loop(bot: Bot, settings: Settings) -> None:
             due_posts = await list_due_scheduled_posts(settings.db_path, now_utc_iso=now, limit=10)
             for post in due_posts:
                 try:
-                    await bot.send_message(settings.target_channel_id, post.telegram_text, disable_web_page_preview=True)
-                    await set_status(settings.db_path, post.id, "published")
-                    logger.info("Scheduled post #%s published", post.id)
+                    result = await publish_once(bot, settings, post.id, scheduled_only=True, now=now)
+                    if result == "published":
+                        logger.info("Scheduled post #%s published", post.id)
                 except Exception:
                     logger.exception("Failed to publish scheduled post #%s", post.id)
         except Exception:

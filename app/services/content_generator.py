@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from services.ai_client import AIClient
+from services.ai_client import AIClient, AIClientError
 
 
 STYLE_PRESETS: Dict[str, Dict[str, str]] = {
@@ -136,7 +136,7 @@ Return this JSON shape exactly:
     ideas = data.get("ideas", [])
     if not isinstance(ideas, list):
         return []
-    return [str(item).strip() for item in ideas if str(item).strip()][:count]
+    return _normalize_string_list(ideas, limit=count)
 
 
 async def generate_titles(ai: AIClient, topic: str, *, style: str = "expert", count: int = 10) -> List[str]:
@@ -161,7 +161,7 @@ Return this JSON shape exactly:
     titles = data.get("titles", [])
     if not isinstance(titles, list):
         return []
-    return [str(item).strip() for item in titles if str(item).strip()][:count]
+    return _normalize_string_list(titles, limit=count)
 
 
 async def generate_post(ai: AIClient, topic: str, *, style: str = "expert") -> Dict[str, Any]:
@@ -204,6 +204,8 @@ Rules:
         max_tokens=950,
     )
 
+    if not isinstance(text, str) or not text.strip():
+        raise AIClientError("AI returned empty post")
     title = _extract_section(text, "TITLE") or topic[:90]
     body = _extract_section(text, "POST") or text
     cta = _extract_section(text, "CTA") or ""
@@ -262,7 +264,10 @@ Return this JSON shape exactly:
 """.strip()
 
     data = await ai.chat_json(IMPROVE_SYSTEM_PROMPT, prompt, max_tokens=950)
-    return _normalize_post_data(data)
+    result = _normalize_post_data(data)
+    if not result["body"]:
+        raise AIClientError("AI returned no valid post body")
+    return result
 
 
 async def generate_content_plan(ai: AIClient, topic: str, *, style: str = "expert", days: int = 7) -> List[Dict[str, Any]]:
@@ -292,19 +297,19 @@ Return this JSON shape exactly:
         return []
 
     items: List[Dict[str, Any]] = []
-    for index, raw in enumerate(raw_items, start=1):
+    for raw in raw_items[:days * 3]:
         if not isinstance(raw, dict):
             continue
-        title = str(raw.get("title", "")).strip()
+        title = _text(raw.get("title", ""))
         if not title:
             continue
         items.append(
             {
-                "day": int(raw.get("day", index) or index),
+                "day": len(items) + 1,
                 "title": title,
-                "angle": str(raw.get("angle", "")).strip(),
-                "format": str(raw.get("format", raw.get("content_format", ""))).strip(),
-                "cta": str(raw.get("cta", "")).strip(),
+                "angle": _text(raw.get("angle", "")),
+                "format": _text(raw.get("format", raw.get("content_format", ""))),
+                "cta": _text(raw.get("cta", "")),
             }
         )
     return items[:days]
@@ -389,8 +394,8 @@ def _normalize_creative_package(data: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             audiences.append(
                 {
-                    "name": str(raw.get("name", "")).strip(),
-                    "segment": str(raw.get("segment", "")).strip(),
+                    "name": _text(raw.get("name", "")),
+                    "segment": _text(raw.get("segment", "")),
                     "pain_points": _normalize_string_list(raw.get("pain_points", []), limit=6),
                     "motivations": _normalize_string_list(raw.get("motivations", []), limit=6),
                     "objections": _normalize_string_list(raw.get("objections", []), limit=6),
@@ -404,27 +409,27 @@ def _normalize_creative_package(data: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             creatives.append(
                 {
-                    "audience": str(raw.get("audience", "")).strip(),
-                    "pain": str(raw.get("pain", "")).strip(),
-                    "hypothesis": str(raw.get("hypothesis", "")).strip(),
-                    "angle": str(raw.get("angle", "")).strip(),
-                    "headline": str(raw.get("headline", "")).strip(),
-                    "primary_text": str(raw.get("primary_text", raw.get("text", ""))).strip(),
-                    "visual_prompt": str(raw.get("visual_prompt", "")).strip(),
-                    "short_video_script": str(raw.get("short_video_script", raw.get("video_script", ""))).strip(),
-                    "cta": str(raw.get("cta", "")).strip(),
-                    "platform": str(raw.get("platform", "")).strip(),
-                    "risk_notes": str(raw.get("risk_notes", "")).strip(),
+                    "audience": _text(raw.get("audience", "")),
+                    "pain": _text(raw.get("pain", "")),
+                    "hypothesis": _text(raw.get("hypothesis", "")),
+                    "angle": _text(raw.get("angle", "")),
+                    "headline": _text(raw.get("headline", "")),
+                    "primary_text": _text(raw.get("primary_text", raw.get("text", ""))),
+                    "visual_prompt": _text(raw.get("visual_prompt", "")),
+                    "short_video_script": _text(raw.get("short_video_script", raw.get("video_script", ""))),
+                    "cta": _text(raw.get("cta", "")),
+                    "platform": _text(raw.get("platform", "")),
+                    "risk_notes": _text(raw.get("risk_notes", "")),
                 }
             )
 
     return {
-        "product_summary": str(data.get("product_summary", "")).strip(),
-        "campaign_goal": str(data.get("campaign_goal", "")).strip(),
+        "product_summary": _text(data.get("product_summary", "")),
+        "campaign_goal": _text(data.get("campaign_goal", "")),
         "audiences": audiences,
         "creatives": creatives,
         "testing_plan": _normalize_string_list(testing_raw, limit=10),
-        "recommended_next_step": str(data.get("recommended_next_step", "")).strip(),
+        "recommended_next_step": _text(data.get("recommended_next_step", "")),
     }
 
 
@@ -432,10 +437,10 @@ def _normalize_string_list(value: Any, *, limit: int = 10) -> List[str]:
     if isinstance(value, str):
         items = [item.strip() for item in value.replace(";", "\n").split("\n")]
     elif isinstance(value, list):
-        items = [str(item).strip() for item in value]
+        items = [_text(item) for item in value[:100]]
     else:
         items = []
-    return [item for item in items if item][:limit]
+    return [item[:1000] for item in items if item][:limit]
 
 
 async def adapt_content(ai: AIClient, source_text: str, *, style: str = "expert") -> Dict[str, Any]:
@@ -579,11 +584,14 @@ Rules:
         prompt,
         max_tokens=max_tokens,
     )
-    return _clean_plain_output(text)
+    result = _clean_plain_output(text)
+    if not result:
+        raise AIClientError("AI returned empty adaptation")
+    return result
 
 
 def _clean_plain_output(value: str) -> str:
-    value = str(value or "").strip()
+    value = _text(value)
     if value.startswith("```"):
         lines = value.splitlines()
         if lines and lines[0].strip().startswith("```"):
@@ -640,9 +648,9 @@ def _limit_text(value: str, max_chars: int) -> str:
 
 def _normalize_post_data(data: Dict[str, Any]) -> Dict[str, Any]:
     return {
-        "title": str(data.get("title", "")).strip(),
-        "body": str(data.get("body", "")).strip(),
-        "cta": str(data.get("cta", "")).strip(),
+        "title": _text(data.get("title", "")),
+        "body": _text(data.get("body", "")),
+        "cta": _text(data.get("cta", "")),
         "hashtags": _normalize_hashtags(data.get("hashtags", [])),
     }
 
@@ -651,7 +659,7 @@ def _normalize_hashtags(value: Any) -> List[str]:
     if isinstance(value, str):
         raw = value.replace(",", " ").split()
     elif isinstance(value, list):
-        raw = [str(item) for item in value]
+        raw = [_text(item) for item in value[:100]]
     else:
         raw = []
 
@@ -664,3 +672,7 @@ def _normalize_hashtags(value: Any) -> List[str]:
             tag = f"#{tag}"
         tags.append(tag)
     return tags[:8]
+
+
+def _text(value: Any) -> str:
+    return value.strip()[:8000] if isinstance(value, str) else ""

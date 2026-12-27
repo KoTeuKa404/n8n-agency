@@ -5,7 +5,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 import httpx
@@ -27,7 +27,7 @@ class AIProvider:
     name: str
     label: str
     base_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     models: list[str]
     timeout_seconds: int
 
@@ -35,6 +35,10 @@ class AIProvider:
 class AIClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._http = httpx.AsyncClient(follow_redirects=False)
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
 
     @asynccontextmanager
     async def status_notifications(self, callback: StatusCallback):
@@ -270,12 +274,18 @@ class AIClient:
 
         for attempt in range(5):
             try:
-                async with httpx.AsyncClient(timeout=provider.timeout_seconds) as client:
-                    response = await client.post(
-                        f"{provider.base_url}/chat/completions",
-                        headers=headers,
-                        json=payload,
-                    )
+                async with self._http.stream(
+                    "POST", f"{provider.base_url}/chat/completions",
+                    headers=headers, json=payload, timeout=provider.timeout_seconds,
+                ) as incoming:
+                    status = incoming.status_code
+                    body = bytearray()
+                    if 200 <= status < 300:
+                        async for chunk in incoming.aiter_bytes(chunk_size=65536):
+                            if len(body) + len(chunk) > 2 * 1024 * 1024:
+                                raise AIClientError("AI response exceeds size limit")
+                            body.extend(chunk)
+                    response = httpx.Response(status, content=bytes(body))
 
                 if response.status_code in retry_statuses:
                     last_error = _short_response_error(response, provider=provider, model=model)
@@ -287,19 +297,22 @@ class AIClient:
                         continue
                     raise AIClientError(last_error)
 
-                if response.status_code >= 400:
+                if not 200 <= response.status_code < 300:
                     raise AIClientError(_short_response_error(response, provider=provider, model=model))
 
-                data = response.json()
                 try:
-                    return str(data["choices"][0]["message"]["content"]).strip()
-                except (KeyError, IndexError, TypeError) as exc:
+                    data = response.json()
+                    content = data["choices"][0]["message"]["content"]
+                    if not isinstance(content, str) or not content.strip():
+                        raise ValueError("Empty or invalid content")
+                    return content.strip()
+                except (KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
                     raise AIClientError(
-                        f"Unexpected AI response format from {provider.label}/{model}: {str(data)[:500]}"
+                        f"Invalid JSON or unexpected AI response format from {provider.label}/{model}"
                     ) from exc
 
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                last_error = f"Network/timeout error for {provider.label}/{model}: {exc}"
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                last_error = f"Network/timeout error for {provider.label}/{model}"
                 if provider.name == "primary" and self.settings.ai_fallback_to_local:
                     raise AIClientError(last_error) from exc
                 if attempt < 4:
@@ -379,10 +392,7 @@ def _looks_temporary_or_overloaded(error_text: str) -> bool:
 
 
 def _short_response_error(response: httpx.Response, *, provider: AIProvider, model: str) -> str:
-    body = response.text.strip().replace("\n", " ")
-    if len(body) > 700:
-        body = body[:700] + "..."
-    return f"AI HTTP {response.status_code} on {provider.label}/{model}: {body or response.reason_phrase}"
+    return f"AI HTTP {response.status_code} on {provider.label}/{model}"
 
 
 def _extract_json_object(text: str) -> Dict[str, Any]:
@@ -399,14 +409,16 @@ def _extract_json_object(text: str) -> Dict[str, Any]:
     json_text = _first_balanced_json_object(cleaned)
     if not json_text:
         raise AIClientError(
-            f"AI did not return a complete JSON object. Response length={len(text)}. Start: {text[:300]}"
+            f"AI did not return a complete JSON object. Response length={len(text)}"
         )
 
     try:
         parsed = json.loads(json_text)
+    except RecursionError as exc:
+        raise AIClientError("Invalid JSON: excessive nesting") from exc
     except json.JSONDecodeError as exc:
         raise AIClientError(
-            f"Invalid JSON from AI. Response length={len(text)}. JSON error: {exc}. Start: {text[:300]}"
+            f"Invalid JSON from AI. Response length={len(text)}. JSON error at position {exc.pos}"
         ) from exc
 
     if not isinstance(parsed, dict):
@@ -420,6 +432,7 @@ def _first_balanced_json_object(text: str) -> Optional[str]:
         return None
 
     depth = 0
+    nesting = 0
     in_string = False
     escape = False
 
@@ -435,6 +448,12 @@ def _first_balanced_json_object(text: str) -> Optional[str]:
                 in_string = False
             continue
 
+        if char in "{[":
+            nesting += 1
+            if nesting > 64:
+                raise AIClientError("Invalid JSON: excessive nesting")
+        elif char in "}]":
+            nesting -= 1
         if char == '"':
             in_string = True
         elif char == "{":

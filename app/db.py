@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS bot_settings (
 );
 """
 
-VALID_STATUSES = {"draft", "approved", "scheduled", "published", "rejected"}
+VALID_STATUSES = {"draft", "approved", "scheduled", "published", "rejected", "publishing", "publish_unknown"}
 
 
 async def init_db(db_path: str) -> None:
@@ -111,6 +111,7 @@ async def init_db(db_path: str) -> None:
         await _ensure_column(db, "posts", "scheduled_at", "TEXT NOT NULL DEFAULT ''")
         await _ensure_column(db, "posts", "style", "TEXT NOT NULL DEFAULT 'expert'")
         await db.execute("INSERT OR IGNORE INTO bot_settings(key, value) VALUES ('selected_style', 'expert')")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_posts_schedule ON posts(status, scheduled_at)")
         await db.commit()
 
 
@@ -189,11 +190,11 @@ async def list_posts(
 
 
 async def set_status(db_path: str, post_id: int, status: str) -> bool:
-    if status not in VALID_STATUSES:
+    if status not in {"draft", "approved", "rejected"}:
         raise ValueError(f"Invalid status: {status}")
 
     async with aiosqlite.connect(db_path) as db:
-        cursor = await db.execute("UPDATE posts SET status = ? WHERE id = ?", (status, post_id))
+        cursor = await db.execute("UPDATE posts SET status = ?, scheduled_at = '' WHERE id = ? AND status IN ('draft', 'approved', 'scheduled')", (status, post_id))
         await db.commit()
         return cursor.rowcount > 0
 
@@ -201,7 +202,7 @@ async def set_status(db_path: str, post_id: int, status: str) -> bool:
 async def schedule_post(db_path: str, post_id: int, scheduled_at_utc: str) -> bool:
     async with aiosqlite.connect(db_path) as db:
         cursor = await db.execute(
-            "UPDATE posts SET status = 'scheduled', scheduled_at = ? WHERE id = ?",
+            "UPDATE posts SET status = 'scheduled', scheduled_at = ? WHERE id = ? AND status IN ('draft', 'approved', 'scheduled')",
             (scheduled_at_utc, post_id),
         )
         await db.commit()
@@ -308,30 +309,92 @@ async def update_post_content(
     cta: str = "",
     hashtags: Iterable[str] | str = "",
     style: Optional[str] = None,
+    expected: Optional[ContentPost] = None,
 ) -> bool:
     if isinstance(hashtags, str):
         hashtags_text = hashtags
     else:
         hashtags_text = " ".join(tag.strip() for tag in hashtags if tag.strip())
 
+    if expected is not None and expected.id != post_id:
+        return False
+    guard = ""
+    params = ()
+    if expected is not None:
+        guard = " AND title = ? AND body = ? AND cta = ? AND hashtags = ? AND style = ? AND status = ? AND scheduled_at = ?"
+        params = (expected.title, expected.body, expected.cta, expected.hashtags, expected.style, expected.status, expected.scheduled_at)
     async with aiosqlite.connect(db_path) as db:
         if style is None:
             cursor = await db.execute(
                 """
                 UPDATE posts
                 SET title = ?, body = ?, cta = ?, hashtags = ?
-                WHERE id = ?
-                """,
-                (title.strip(), body.strip(), cta.strip(), hashtags_text.strip(), post_id),
+                WHERE id = ? AND status IN ('draft', 'approved', 'scheduled')
+                """ + guard,
+                (title.strip(), body.strip(), cta.strip(), hashtags_text.strip(), post_id) + params,
             )
         else:
             cursor = await db.execute(
                 """
                 UPDATE posts
                 SET title = ?, body = ?, cta = ?, hashtags = ?, style = ?
-                WHERE id = ?
-                """,
-                (title.strip(), body.strip(), cta.strip(), hashtags_text.strip(), style.strip(), post_id),
+                WHERE id = ? AND status IN ('draft', 'approved', 'scheduled')
+                """ + guard,
+                (title.strip(), body.strip(), cta.strip(), hashtags_text.strip(), style.strip(), post_id) + params,
             )
         await db.commit()
         return cursor.rowcount > 0
+
+async def claim_publication(db_path: str, post_id: int, *, scheduled_only: bool = False, now: str = "") -> Optional[ContentPost]:
+    async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+        if scheduled_only:
+            cursor = await db.execute("UPDATE posts SET status = 'publishing' WHERE id = ? AND status = 'scheduled' AND scheduled_at != '' AND scheduled_at <= ?", (post_id, now))
+        else:
+            cursor = await db.execute("UPDATE posts SET status = 'publishing' WHERE id = ? AND status IN ('draft', 'approved', 'scheduled')", (post_id,))
+        if cursor.rowcount != 1:
+            return None
+        cursor = await db.execute("SELECT * FROM posts WHERE id = ?", (post_id,))
+        row = await cursor.fetchone()
+        await db.commit()
+        return ContentPost(**dict(row))
+
+
+async def finish_publication(db_path: str, post_id: int, *, success: bool) -> None:
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("UPDATE posts SET status = ? WHERE id = ? AND status = 'publishing'", ("published" if success else "publish_unknown", post_id))
+        await db.commit()
+
+async def resolve_unknown_publication(db_path: str, post_id: int, *, delivered: bool) -> bool:
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            "UPDATE posts SET status = ?, scheduled_at = '' WHERE id = ? AND status = 'publish_unknown'",
+            ("published" if delivered else "approved", post_id),
+        )
+        await db.commit()
+        return cursor.rowcount == 1
+
+async def release_oversized_publication(db_path: str, post_id: int) -> None:
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("UPDATE posts SET status = 'approved', scheduled_at = '' WHERE id = ? AND status = 'publishing'", (post_id,))
+        await db.commit()
+
+
+async def create_plan_post_once(db_path: str, item_id: int, *, title: str, body: str, cta: str = "", hashtags: Iterable[str] | str = "", style: str = "expert") -> Optional[int]:
+    hashtags_text = hashtags if isinstance(hashtags, str) else " ".join(tag.strip() for tag in hashtags if tag.strip())
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute("SELECT post_id FROM content_plan_items WHERE id = ?", (item_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        if row[0] is not None:
+            return int(row[0])
+        cursor = await db.execute(
+            "INSERT INTO posts(title, body, cta, hashtags, status, created_at, style) VALUES (?, ?, ?, ?, 'draft', ?, ?)",
+            (title.strip(), body.strip(), cta.strip(), hashtags_text.strip(), datetime.now(timezone.utc).isoformat(), style.strip()),
+        )
+        post_id = int(cursor.lastrowid)
+        await db.execute("UPDATE content_plan_items SET post_id = ? WHERE id = ?", (post_id, item_id))
+        await db.commit()
+        return post_id
