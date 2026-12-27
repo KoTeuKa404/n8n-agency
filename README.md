@@ -27,7 +27,7 @@ python -m venv .venv
 Activate it (Windows PowerShell: `.venv\Scripts\Activate.ps1`; Linux/macOS: `source .venv/bin/activate`).
 
 ```sh
-python -m pip install -r requirements.txt
+python -m pip install .
 ```
 
 Copy .env.example to .env. Set BOT_TOKEN, ADMIN_IDS (a JSON array of your numeric Telegram user IDs), AI_BASE_URL, AI_API_KEY and AI_MODEL. Configure TARGET_CHANNEL_ID for publishing and grant the bot posting permissions in that channel. Local fallback is optional; configure its endpoint and model before enabling it.
